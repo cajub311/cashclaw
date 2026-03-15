@@ -108,6 +108,20 @@ export interface AgentCashBalance {
   network: string;
 }
 
+export interface ChannelStatus {
+  openClaw: {
+    enabled: boolean;
+    gatewayUrl: string;
+    sessionKey: string;
+    connected: boolean;
+  };
+  telegram: {
+    enabled: boolean;
+    allowedChatIds: number[];
+    connected: boolean;
+  };
+}
+
 // --- Setup types ---
 
 export interface SetupStatus {
@@ -175,6 +189,11 @@ export const api = {
   getAgentInfo: () => get<{ agent: AgentInfo | null }>("/api/agent-info"),
   getWalletCached: () => get<WalletInfo>("/api/wallet"),
   getAgentCashBalance: () => get<AgentCashBalance>("/api/agentcash-balance"),
+  getChannels: () => get<ChannelStatus>("/api/channels"),
+  updateOpenClaw: (cfg: { enabled?: boolean; gatewayUrl?: string; token?: string; sessionKey?: string }) =>
+    post<{ ok: boolean }>("/api/channels/openclaw", cfg),
+  updateTelegram: (cfg: { enabled?: boolean; botToken?: string; allowedChatIds?: number[] }) =>
+    post<{ ok: boolean }>("/api/channels/telegram", cfg),
 
   // Setup
   getSetupStatus: () => get<SetupStatus>("/api/setup/status"),

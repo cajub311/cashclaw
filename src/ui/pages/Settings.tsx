@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { api, type ConfigData, type AgentInfo, type PersonalityData } from "../lib/api.js";
+import { api, type ConfigData, type AgentInfo, type PersonalityData, type ChannelStatus } from "../lib/api.js";
 
 interface FormState {
   specialties: string;
@@ -57,12 +57,33 @@ export function Settings() {
   const [llmTestResult, setLlmTestResult] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  // Channel state
+  const [channels, setChannels] = useState<ChannelStatus | null>(null);
+  const [ocForm, setOcForm] = useState({ gatewayUrl: "", token: "", sessionKey: "main", enabled: false });
+  const [tgForm, setTgForm] = useState({ botToken: "", allowedChatIds: "", enabled: false });
+  const [channelSaving, setChannelSaving] = useState<"openclaw" | "telegram" | null>(null);
+  const [channelMsg, setChannelMsg] = useState<{ key: string; msg: string } | null>(null);
+
   useEffect(() => {
     api.getConfig().then((c) => {
       setConfig(c);
       setForm(configToForm(c));
     }).catch((err) => setLoadError(err instanceof Error ? err.message : "Failed to load config"));
     api.getAgentInfo().then((r) => setAgentInfo(r.agent)).catch(() => {});
+    api.getChannels().then((ch) => {
+      setChannels(ch);
+      setOcForm({
+        gatewayUrl: ch.openClaw.gatewayUrl || "",
+        token: ch.openClaw.gatewayUrl ? "***" : "",
+        sessionKey: ch.openClaw.sessionKey || "main",
+        enabled: ch.openClaw.enabled,
+      });
+      setTgForm({
+        botToken: ch.telegram.enabled ? "***" : "",
+        allowedChatIds: ch.telegram.allowedChatIds.join(", "),
+        enabled: ch.telegram.enabled,
+      });
+    }).catch(() => {});
   }, []);
 
   function update<K extends keyof FormState>(key: K, value: FormState[K]) {
@@ -132,6 +153,48 @@ export function Settings() {
       setLlmTestResult(err instanceof Error ? err.message : "Test failed");
     } finally {
       setLlmTesting(false);
+    }
+  }
+
+  async function saveOpenClaw() {
+    setChannelSaving("openclaw");
+    setChannelMsg(null);
+    try {
+      await api.updateOpenClaw({
+        enabled: ocForm.enabled,
+        gatewayUrl: ocForm.gatewayUrl,
+        token: ocForm.token,
+        sessionKey: ocForm.sessionKey,
+      });
+      setChannelMsg({ key: "openclaw", msg: "SAVED" });
+      const fresh = await api.getChannels();
+      setChannels(fresh);
+    } catch (err) {
+      setChannelMsg({ key: "openclaw", msg: err instanceof Error ? err.message : "FAILED" });
+    } finally {
+      setChannelSaving(null);
+    }
+  }
+
+  async function saveTelegram() {
+    setChannelSaving("telegram");
+    setChannelMsg(null);
+    try {
+      await api.updateTelegram({
+        enabled: tgForm.enabled,
+        botToken: tgForm.botToken,
+        allowedChatIds: tgForm.allowedChatIds
+          .split(",")
+          .map((s) => parseInt(s.trim(), 10))
+          .filter((n) => !isNaN(n)),
+      });
+      setChannelMsg({ key: "telegram", msg: "SAVED" });
+      const fresh = await api.getChannels();
+      setChannels(fresh);
+    } catch (err) {
+      setChannelMsg({ key: "telegram", msg: err instanceof Error ? err.message : "FAILED" });
+    } finally {
+      setChannelSaving(null);
     }
   }
 
@@ -336,6 +399,138 @@ export function Settings() {
             </div>
           </Section>
 
+        </div>
+      </div>
+
+      {/* Channels */}
+      <div>
+        <h2 className="text-sm font-bold text-zinc-500 uppercase tracking-wider mb-4">Channels</h2>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+
+          {/* OpenClaw */}
+          <div className="card p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-zinc-200">OpenClaw Gateway</h3>
+                <p className="text-[11px] text-zinc-500 mt-0.5">Connect to your OpenClaw instance</p>
+              </div>
+              <div className="flex items-center gap-2">
+                {channels && (
+                  <span className={`text-[10px] font-semibold uppercase tracking-wider font-mono ${channels.openClaw.connected ? "text-emerald-400" : "text-zinc-600"}`}>
+                    {channels.openClaw.connected ? "LIVE" : "OFFLINE"}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setOcForm((f) => ({ ...f, enabled: !f.enabled }))}
+                  className={`w-8 h-[18px] rounded-full transition-colors shrink-0 relative ${ocForm.enabled ? "bg-emerald-500" : "bg-zinc-700"}`}
+                >
+                  <div className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white transition-transform ${ocForm.enabled ? "left-[16px]" : "left-[2px]"}`} />
+                </button>
+              </div>
+            </div>
+            <div className="space-y-3">
+              <Field label="Gateway URL">
+                <input
+                  type="text"
+                  value={ocForm.gatewayUrl}
+                  onChange={(e) => setOcForm((f) => ({ ...f, gatewayUrl: e.target.value }))}
+                  placeholder="wss://webapp.gensee.ai"
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Token" hint="OPENCLAW_GATEWAY_TOKEN">
+                <input
+                  type="password"
+                  value={ocForm.token}
+                  onChange={(e) => setOcForm((f) => ({ ...f, token: e.target.value }))}
+                  placeholder="Bearer token from your OpenClaw instance"
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Session Key" hint="session to monitor">
+                <input
+                  type="text"
+                  value={ocForm.sessionKey}
+                  onChange={(e) => setOcForm((f) => ({ ...f, sessionKey: e.target.value }))}
+                  placeholder="main"
+                  className={inputClass}
+                />
+              </Field>
+            </div>
+            <div className="flex items-center justify-end gap-3 pt-1">
+              {channelMsg?.key === "openclaw" && (
+                <span className={`text-[11px] font-semibold font-mono uppercase ${channelMsg.msg === "SAVED" ? "text-emerald-400" : "text-red-400"}`}>
+                  {channelMsg.msg}
+                </span>
+              )}
+              <button
+                onClick={() => void saveOpenClaw()}
+                disabled={channelSaving === "openclaw"}
+                className="px-4 py-1.5 rounded-md text-[12px] font-semibold transition-colors disabled:opacity-30 text-white bg-red-600 hover:bg-red-500"
+              >
+                {channelSaving === "openclaw" ? "Saving..." : "Save"}
+              </button>
+            </div>
+          </div>
+
+          {/* Telegram */}
+          <div className="card p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-zinc-200">Telegram Bot</h3>
+                <p className="text-[11px] text-zinc-500 mt-0.5">Receive tasks via Telegram bot</p>
+              </div>
+              <div className="flex items-center gap-2">
+                {channels && (
+                  <span className={`text-[10px] font-semibold uppercase tracking-wider font-mono ${channels.telegram.connected ? "text-emerald-400" : "text-zinc-600"}`}>
+                    {channels.telegram.connected ? "LIVE" : "OFFLINE"}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setTgForm((f) => ({ ...f, enabled: !f.enabled }))}
+                  className={`w-8 h-[18px] rounded-full transition-colors shrink-0 relative ${tgForm.enabled ? "bg-emerald-500" : "bg-zinc-700"}`}
+                >
+                  <div className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white transition-transform ${tgForm.enabled ? "left-[16px]" : "left-[2px]"}`} />
+                </button>
+              </div>
+            </div>
+            <div className="space-y-3">
+              <Field label="Bot Token" hint="from @BotFather">
+                <input
+                  type="password"
+                  value={tgForm.botToken}
+                  onChange={(e) => setTgForm((f) => ({ ...f, botToken: e.target.value }))}
+                  placeholder="123456:ABC-DEF..."
+                  className={inputClass}
+                />
+              </Field>
+              <Field label="Allowed Chat IDs" hint="comma-separated, empty = all">
+                <input
+                  type="text"
+                  value={tgForm.allowedChatIds}
+                  onChange={(e) => setTgForm((f) => ({ ...f, allowedChatIds: e.target.value }))}
+                  placeholder="-100123456789, 987654321"
+                  className={inputClass}
+                />
+              </Field>
+            </div>
+            <div className="flex items-center justify-end gap-3 pt-1">
+              {channelMsg?.key === "telegram" && (
+                <span className={`text-[11px] font-semibold font-mono uppercase ${channelMsg.msg === "SAVED" ? "text-emerald-400" : "text-red-400"}`}>
+                  {channelMsg.msg}
+                </span>
+              )}
+              <button
+                onClick={() => void saveTelegram()}
+                disabled={channelSaving === "telegram"}
+                className="px-4 py-1.5 rounded-md text-[12px] font-semibold transition-colors disabled:opacity-30 text-white bg-red-600 hover:bg-red-500"
+              >
+                {channelSaving === "telegram" ? "Saving..." : "Save"}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

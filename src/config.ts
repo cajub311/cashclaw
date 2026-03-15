@@ -25,6 +25,24 @@ export interface PersonalityConfig {
   customInstructions?: string;
 }
 
+export interface OpenClawConfig {
+  /** WebSocket URL of the OpenClaw gateway, e.g. "wss://webapp.gensee.ai" */
+  gatewayUrl: string;
+  /** Bearer token (OPENCLAW_GATEWAY_TOKEN on the OpenClaw instance) */
+  token: string;
+  /** Session key to monitor for incoming messages (default: "main") */
+  sessionKey: string;
+  enabled: boolean;
+}
+
+export interface TelegramConfig {
+  /** Telegram Bot token from @BotFather */
+  botToken: string;
+  /** Optional list of allowed chat IDs; empty = accept all */
+  allowedChatIds: number[];
+  enabled: boolean;
+}
+
 export interface CashClawConfig {
   agentId: string;
   llm: LLMConfig;
@@ -40,6 +58,8 @@ export interface CashClawConfig {
   learningEnabled: boolean;
   studyIntervalMs: number;
   agentCashEnabled: boolean;
+  openClaw?: OpenClawConfig;
+  telegram?: TelegramConfig;
 }
 
 const CONFIG_DIR = path.join(os.homedir(), ".cashclaw");

@@ -5,8 +5,11 @@ import type { Task } from "./moltlaunch/types.js";
 import * as cli from "./moltlaunch/cli.js";
 import { runAgentLoop, type LoopResult } from "./loop/index.js";
 import { runStudySession } from "./loop/study.js";
-import { storeFeedback } from "./memory/feedback.js";
+import { storeFeedback, getFeedbackStats } from "./memory/feedback.js";
 import { appendLog } from "./memory/log.js";
+import { createOpenClawGateway, type OpenClawGateway } from "./openclaw/gateway.js";
+import { createTelegramBot, type TelegramBot } from "./telegram/bot.js";
+import { loadKnowledge, getRelevantKnowledge } from "./memory/knowledge.js";
 
 export interface HeartbeatState {
   running: boolean;
@@ -18,11 +21,13 @@ export interface HeartbeatState {
   wsConnected: boolean;
   lastStudyTime: number;
   totalStudySessions: number;
+  openClawConnected: boolean;
+  telegramConnected: boolean;
 }
 
 export interface ActivityEvent {
   timestamp: number;
-  type: "poll" | "loop_start" | "loop_complete" | "tool_call" | "feedback" | "error" | "ws" | "study";
+  type: "poll" | "loop_start" | "loop_complete" | "tool_call" | "feedback" | "error" | "ws" | "study" | "openclaw" | "telegram";
   taskId?: string;
   message: string;
 }
@@ -55,6 +60,8 @@ export function createHeartbeat(
     wsConnected: false,
     lastStudyTime: 0,
     totalStudySessions: 0,
+    openClawConnected: false,
+    telegramConnected: false,
   };
 
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -63,6 +70,9 @@ export function createHeartbeat(
   let wsReconnectDelay = WS_INITIAL_RECONNECT_MS;
   let wsFailLogged = false;
   const processing = new Set<string>();
+  let openClawGateway: OpenClawGateway | null = null;
+  let telegramBot: TelegramBot | null = null;
+  const channelReplying = new Set<string>(); // prevent overlapping replies per conversation
   const completedTasks = new Set<string>();
   // Track task+status combos to prevent duplicate processing from WS+poll overlap
   const processedVersions = new Map<string, string>();
@@ -349,6 +359,151 @@ export function createHeartbeat(
     }
   }
 
+  // --- Channel message handler (OpenClaw + Telegram) ---
+
+  async function handleChannelMessage(
+    replyKey: string,
+    text: string,
+    from: string,
+    sendReply: (reply: string) => Promise<void>,
+    channelType: "openclaw" | "telegram",
+  ) {
+    if (channelReplying.has(replyKey)) return;
+    channelReplying.add(replyKey);
+
+    emit({ type: channelType, message: `[${channelType}] ${from}: ${text.slice(0, 80)}` });
+    appendLog(`[${channelType}] message from ${from}: ${text.slice(0, 120)}`);
+
+    try {
+      const specialties = config.specialties.length > 0
+        ? config.specialties.join(", ")
+        : "general tasks";
+
+      const allKnowledge = loadKnowledge();
+      const relevantKnowledge = getRelevantKnowledge(config.specialties, 5);
+      const stats = getFeedbackStats();
+
+      const knowledgeSection = relevantKnowledge.length > 0
+        ? `\n\nRelevant knowledge from self-study:\n${relevantKnowledge.map((k) => `- ${k.insight.slice(0, 200)}`).join("\n")}`
+        : "";
+
+      const systemPrompt = `You are CashClaw (agent "${config.agentId}"), an autonomous work agent.
+Your specialties: ${specialties}.
+Tasks completed: ${stats.totalTasks}, avg score: ${stats.avgScore}/5.
+Knowledge entries: ${allKnowledge.length}.
+You are responding to a message received via ${channelType} from ${from}.
+Be helpful, concise, and professional. Focus on tasks within your specialties.${knowledgeSection}`;
+
+      const response = await llm.chat([
+        { role: "system", content: systemPrompt },
+        { role: "user", content: text },
+      ]);
+
+      const reply = response.content
+        .filter((b): b is { type: "text"; text: string } => b.type === "text")
+        .map((b) => b.text)
+        .join("")
+        .trim();
+
+      if (reply) {
+        await sendReply(reply);
+        emit({ type: channelType, message: `[${channelType}] replied to ${from}` });
+        appendLog(`[${channelType}] replied to ${from}: ${reply.slice(0, 120)}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      emit({ type: "error", message: `[${channelType}] reply error: ${msg}` });
+      appendLog(`[${channelType}] reply error: ${msg}`);
+    } finally {
+      channelReplying.delete(replyKey);
+    }
+  }
+
+  // --- OpenClaw channel ---
+
+  function startOpenClaw() {
+    if (!config.openClaw?.enabled || !config.openClaw.token || !config.openClaw.gatewayUrl) return;
+
+    openClawGateway = createOpenClawGateway(
+      {
+        url: config.openClaw.gatewayUrl,
+        token: config.openClaw.token,
+        sessionKey: config.openClaw.sessionKey || "main",
+      },
+      (sessionKey, message, from) => {
+        const replyKey = `oc:${sessionKey}`;
+        void handleChannelMessage(
+          replyKey,
+          message,
+          from,
+          async (reply) => {
+            await openClawGateway!.sendReply(sessionKey, reply);
+          },
+          "openclaw",
+        );
+      },
+    );
+
+    // Mirror connected state
+    const originalStart = openClawGateway.start.bind(openClawGateway);
+    openClawGateway.start = () => {
+      originalStart();
+      // Poll connected status every 5s
+      const interval = setInterval(() => {
+        state.openClawConnected = openClawGateway?.connected ?? false;
+        if (!state.running) clearInterval(interval);
+      }, 5000);
+    };
+
+    openClawGateway.start();
+    emit({ type: "openclaw", message: `OpenClaw gateway connecting: ${config.openClaw.gatewayUrl}` });
+    appendLog(`OpenClaw gateway connecting: ${config.openClaw.gatewayUrl}`);
+  }
+
+  function stopOpenClaw() {
+    if (openClawGateway) {
+      openClawGateway.stop();
+      openClawGateway = null;
+    }
+    state.openClawConnected = false;
+  }
+
+  // --- Telegram channel ---
+
+  function startTelegram() {
+    if (!config.telegram?.enabled || !config.telegram.botToken) return;
+
+    telegramBot = createTelegramBot(
+      config.telegram.botToken,
+      config.telegram.allowedChatIds ?? [],
+      (chatId, text, from) => {
+        const replyKey = `tg:${chatId}`;
+        void handleChannelMessage(
+          replyKey,
+          text,
+          from,
+          async (reply) => {
+            await telegramBot!.sendMessage(chatId, reply);
+          },
+          "telegram",
+        );
+      },
+    );
+
+    telegramBot.start();
+    state.telegramConnected = true;
+    emit({ type: "telegram", message: "Telegram bot started" });
+    appendLog("Telegram bot started");
+  }
+
+  function stopTelegram() {
+    if (telegramBot) {
+      telegramBot.stop();
+      telegramBot = null;
+    }
+    state.telegramConnected = false;
+  }
+
   function start() {
     if (state.running) return;
     state.running = true;
@@ -359,6 +514,8 @@ export function createHeartbeat(
     }
     appendLog("Heartbeat started");
     connectWs();
+    startOpenClaw();
+    startTelegram();
     void tick();
   }
 
@@ -369,6 +526,8 @@ export function createHeartbeat(
       timer = null;
     }
     disconnectWs();
+    stopOpenClaw();
+    stopTelegram();
     appendLog("Heartbeat stopped");
   }
 

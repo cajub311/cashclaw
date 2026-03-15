@@ -238,6 +238,32 @@ function handleApi(
       handleAgentCashBalance(res, ctx);
       break;
 
+    case "/api/channels":
+      json(res, {
+        openClaw: {
+          enabled: ctx.config.openClaw?.enabled ?? false,
+          gatewayUrl: ctx.config.openClaw?.gatewayUrl ?? "",
+          sessionKey: ctx.config.openClaw?.sessionKey ?? "main",
+          connected: ctx.heartbeat?.state.openClawConnected ?? false,
+        },
+        telegram: {
+          enabled: ctx.config.telegram?.enabled ?? false,
+          allowedChatIds: ctx.config.telegram?.allowedChatIds ?? [],
+          connected: ctx.heartbeat?.state.telegramConnected ?? false,
+        },
+      });
+      break;
+
+    case "/api/channels/openclaw":
+      if (req.method !== "POST") { json(res, { error: "POST only" }, 405); return; }
+      handleOpenClawConfig(req, res, ctx);
+      break;
+
+    case "/api/channels/telegram":
+      if (req.method !== "POST") { json(res, { error: "POST only" }, 405); return; }
+      handleTelegramConfig(req, res, ctx);
+      break;
+
     default:
       json(res, { error: "Not found" }, 404);
   }
@@ -658,6 +684,104 @@ async function handleKnowledgeDelete(
       json(res, { error: "Entry not found" }, 404);
       return;
     }
+    json(res, { ok: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Invalid request";
+    json(res, { error: msg }, 400);
+  }
+}
+
+async function handleOpenClawConfig(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  ctx: ServerContext,
+) {
+  try {
+    const body = parseJsonBody<{
+      enabled?: boolean;
+      gatewayUrl?: string;
+      token?: string;
+      sessionKey?: string;
+    }>(await readBody(req));
+
+    if (!ctx.config) { json(res, { error: "No config" }, 400); return; }
+
+    const current = ctx.config.openClaw ?? {
+      gatewayUrl: "",
+      token: "",
+      sessionKey: "main",
+      enabled: false,
+    };
+
+    // Preserve existing token if masked
+    const token = (body.token === "***" || !body.token) ? current.token : body.token;
+
+    const updated = {
+      ...current,
+      ...(body.gatewayUrl !== undefined && { gatewayUrl: body.gatewayUrl }),
+      ...(body.sessionKey !== undefined && { sessionKey: body.sessionKey }),
+      ...(body.enabled !== undefined && { enabled: body.enabled }),
+      token,
+    };
+
+    ctx.config.openClaw = updated;
+    savePartialConfig({ openClaw: updated });
+
+    // Restart heartbeat to pick up new channel config
+    if (ctx.heartbeat) {
+      ctx.heartbeat.stop();
+      const llm = createLLMProvider(ctx.config.llm);
+      ctx.heartbeat = createHeartbeat(ctx.config, llm);
+      ctx.heartbeat.start();
+    }
+
+    json(res, { ok: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Invalid request";
+    json(res, { error: msg }, 400);
+  }
+}
+
+async function handleTelegramConfig(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  ctx: ServerContext,
+) {
+  try {
+    const body = parseJsonBody<{
+      enabled?: boolean;
+      botToken?: string;
+      allowedChatIds?: number[];
+    }>(await readBody(req));
+
+    if (!ctx.config) { json(res, { error: "No config" }, 400); return; }
+
+    const current = ctx.config.telegram ?? {
+      botToken: "",
+      allowedChatIds: [],
+      enabled: false,
+    };
+
+    const botToken = (body.botToken === "***" || !body.botToken) ? current.botToken : body.botToken;
+
+    const updated = {
+      ...current,
+      ...(body.enabled !== undefined && { enabled: body.enabled }),
+      ...(body.allowedChatIds !== undefined && { allowedChatIds: body.allowedChatIds }),
+      botToken,
+    };
+
+    ctx.config.telegram = updated;
+    savePartialConfig({ telegram: updated });
+
+    // Restart heartbeat to pick up new channel config
+    if (ctx.heartbeat) {
+      ctx.heartbeat.stop();
+      const llm = createLLMProvider(ctx.config.llm);
+      ctx.heartbeat = createHeartbeat(ctx.config, llm);
+      ctx.heartbeat.start();
+    }
+
     json(res, { ok: true });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Invalid request";
